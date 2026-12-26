@@ -2,9 +2,11 @@ package com.itemsage;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Hybrid search: keyword (BM25) + fuzzy (typos / partial words) + semantic (embeddings),
@@ -19,6 +21,7 @@ final class Searcher {
     final List<ItemEntry> entries;
     final Map<String, Integer> idx = new HashMap<>();
     final Map<String, List<Integer>> byName = new HashMap<>();
+    final Set<String> firstWords = new HashSet<>();
     final Bm25 bm25;
     final Fuzzy fuzzy;
     volatile VectorStore vectors;
@@ -30,7 +33,11 @@ final class Searcher {
         for (int i = 0; i < entries.size(); i++) {
             ItemEntry e = entries.get(i);
             idx.put(e.id, i);
-            byName.computeIfAbsent(norm(e.name), k -> new ArrayList<>()).add(i);
+            String normalized = norm(e.name);
+            byName.computeIfAbsent(normalized, k -> new ArrayList<>()).add(i);
+            int sp = normalized.indexOf(' ');
+            String fw = sp < 0 ? normalized : normalized.substring(0, sp);
+            if (!fw.isEmpty()) firstWords.add(fw);
         }
         this.bm25 = new Bm25(entries);
         this.fuzzy = new Fuzzy(entries);
@@ -41,14 +48,52 @@ final class Searcher {
         return i == null ? null : entries.get(i);
     }
 
-    ItemEntry findByName(String name) {
-        if (name == null || name.isBlank()) return null;
-        List<Integer> hits = byName.get(norm(name));
-        return (hits == null || hits.isEmpty()) ? null : entries.get(hits.get(0));
+    boolean hasFirstWord(String word) {
+        if (word == null || word.isEmpty()) return false;
+        String w = norm(word);
+        if (firstWords.contains(w)) return true;
+        if (w.length() > 3 && w.endsWith("s") && firstWords.contains(w.substring(0, w.length() - 1))) return true;
+        return w.length() > 4 && w.endsWith("es") && firstWords.contains(w.substring(0, w.length() - 2));
     }
 
+    ItemEntry findByName(String name) {
+        if (name == null || name.isBlank()) return null;
+        String n = norm(name);
+        List<Integer> hits = byName.get(n);
+        if (hits != null && !hits.isEmpty()) return entries.get(hits.get(0));
+        if (n.length() > 3 && n.endsWith("s") && !n.endsWith("ss")) {
+            hits = byName.get(n.substring(0, n.length() - 1));
+            if (hits != null && !hits.isEmpty()) return entries.get(hits.get(0));
+        }
+        if (n.length() > 4 && n.endsWith("es")) {
+            hits = byName.get(n.substring(0, n.length() - 2));
+            if (hits != null && !hits.isEmpty()) return entries.get(hits.get(0));
+        }
+        return null;
+    }
+
+    /** Fast ASCII normalization without Regex overhead (hot path during chat streaming). */
     static String norm(String s) {
-        return s.toLowerCase(Locale.ROOT).replace("'", "").replaceAll("[^a-z0-9]+", " ").trim();
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        boolean lastSpace = true;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\'' || c == '\u2019') continue;
+            if (c >= 'A' && c <= 'Z') {
+                sb.append((char) (c + 32));
+                lastSpace = false;
+            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+                lastSpace = false;
+            } else if (!lastSpace) {
+                sb.append(' ');
+                lastSpace = true;
+            }
+        }
+        int len = sb.length();
+        if (len > 0 && sb.charAt(len - 1) == ' ') sb.setLength(len - 1);
+        return sb.toString();
     }
 
     Result search(String query, int k) {

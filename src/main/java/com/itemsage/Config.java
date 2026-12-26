@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
-/** Settings live in config/itemsage.properties (plain text, edit it freely). */
+/** Settings live in config/aichatty.properties (plain text, edit it freely). */
 final class Config {
     static volatile Config cur = new Config();
 
@@ -28,6 +28,10 @@ final class Config {
     String baseUrl = "https://api.openai.com/v1";
     String apiKey = "";
     String model = "gpt-6-luna";
+    /** "auto" = try Responses API, auto-fallback to Chat Completions; "responses" or "chat" to force. */
+    String apiMode = "auto";
+    /** Optional extra instructions appended to the AI system prompt (e.g. preferred language or style). */
+    String customPrompt = "";
     /** "auto" = offer web search only for how/why/guide style questions; "on" = always; "off" = never. */
     String webSearchMode = "auto";
     String reasoningEffort = "";
@@ -80,6 +84,8 @@ final class Config {
             c.baseUrl = trimSlash(str(p, "llm.base_url", c.baseUrl));
             c.apiKey = str(p, "llm.api_key", "");
             c.model = str(p, "llm.model", c.model);
+            c.apiMode = apiMode(c, p, c.apiMode);
+            c.customPrompt = str(p, "llm.custom_prompt", c.customPrompt);
             c.webSearchMode = webMode(c, p, c.webSearchMode);
             c.reasoningEffort = str(p, "llm.reasoning_effort", c.reasoningEffort);
             c.webSearchTool = str(p, "llm.web_search_tool", c.webSearchTool);
@@ -114,7 +120,7 @@ final class Config {
         return c;
     }
 
-    /** Updates the given keys in config/itemsage.properties (preserving comments) and reloads Config.cur. */
+    /** Updates the given keys in config/aichatty.properties (preserving comments) and reloads Config.cur. */
     static void save(Map<String, String> updates) {
         Path f = file();
         try {
@@ -171,6 +177,16 @@ final class Config {
     boolean webEnabled() { return !webSearchMode.equals("off"); }
 
     private static String withSpace(String s) { return s.isEmpty() || s.endsWith(" ") ? s : s + " "; }
+
+    private static String apiMode(Config c, Properties p, String def) {
+        String v = p.getProperty("llm.api_mode");
+        if (v == null || v.isBlank()) return def;
+        v = v.trim().toLowerCase();
+        return switch (v) {
+            case "auto", "responses", "chat" -> v;
+            default -> { c.problems.add("llm.api_mode must be auto, responses or chat (got '" + v + "'), using auto"); yield "auto"; }
+        };
+    }
 
     private static String webMode(Config c, Properties p, String def) {
         String v = p.getProperty("llm.web_search");
@@ -250,6 +266,11 @@ final class Config {
             llm.api_key=
             llm.base_url=https://api.openai.com/v1
             llm.model=gpt-6-luna
+            # auto = use Responses API and auto-fallback to /chat/completions for OpenAI-compatible providers.
+            # Set to "chat" to force /chat/completions or "responses" to force /responses.
+            llm.api_mode=auto
+            # Optional extra instructions for the AI (e.g. "Always reply in Arabic" or "Keep answers under 5 lines").
+            llm.custom_prompt=
             # auto = web search is offered only for how/why/guide style questions (faster, cheaper).
             # on = always offered, off = never. Start a question with "web:" to force it for that question.
             llm.web_search=auto

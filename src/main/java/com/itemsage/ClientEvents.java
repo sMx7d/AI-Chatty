@@ -64,6 +64,12 @@ public final class ClientEvents {
             while (Keys.COPY_ID.consumeClick()) {
                 if (mc.screen == null && mc.player != null) copyWorldItemId(mc);
             }
+            while (Keys.SHOPPING.consumeClick()) {
+                if (mc.screen == null && mc.player != null) ShoppingListScreen.open();
+            }
+            while (Keys.HISTORY.consumeClick()) {
+                if (mc.screen == null && mc.player != null) ChatHistoryScreen.open();
+            }
         } catch (Throwable t) {
             Log.error("Key handling failed", t);
         }

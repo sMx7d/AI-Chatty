@@ -1,6 +1,7 @@
 package com.itemsage;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.suggestion.Suggestions;
 import com.mojang.brigadier.suggestion.SuggestionsBuilder;
@@ -74,6 +75,16 @@ final class AskHandler {
                         .then(Commands.argument("item", StringArgumentType.greedyString())
                                 .suggests((ctx, b) -> suggestItems(b, false))
                                 .executes(ctx -> { jei(StringArgumentType.getString(ctx, "item")); return 1; })))
+                .then(Commands.literal("uses")
+                        .then(Commands.argument("item", StringArgumentType.greedyString())
+                                .suggests((ctx, b) -> suggestItems(b, false))
+                                .executes(ctx -> { uses(StringArgumentType.getString(ctx, "item")); return 1; })))
+                .then(Commands.literal("cancel").executes(ctx -> {
+                    if (LlmClient.cancelActive()) Chat.ok("Cancelled the active AI request.");
+                    else Chat.info("No AI request is currently running.");
+                    return 1;
+                }))
+                .then(Commands.literal("history").executes(ctx -> { ChatHistoryScreen.open(); return 1; }))
                 .then(Commands.literal("mod")
                         .then(Commands.argument("name", StringArgumentType.greedyString())
                                 .suggests((ctx, b) -> suggestMods(b))
@@ -94,6 +105,20 @@ final class AskHandler {
                                 .executes(ctx -> { addGoal(StringArgumentType.getString(ctx, "text")); return 1; })))
                 .then(Commands.literal("list")
                         .executes(ctx -> { showList(); return 1; })
+                        .then(Commands.literal("gui").executes(ctx -> { ShoppingListScreen.open(); return 1; }))
+                        .then(Commands.literal("hud").executes(ctx -> {
+                            boolean vis = Hud.toggleShoppingHudVisible();
+                            Chat.ok("Shopping lists HUD is now " + (vis ? "visible" : "hidden") + ".");
+                            return 1;
+                        }))
+                        .then(Commands.literal("remove")
+                                .then(Commands.argument("number", IntegerArgumentType.integer(1, 50))
+                                        .executes(ctx -> {
+                                            int n = IntegerArgumentType.getInteger(ctx, "number");
+                                            if (Hud.removeList(n - 1)) Chat.ok("Removed shopping list #" + n + ".");
+                                            else Chat.warn("No shopping list #" + n + " exists.");
+                                            return 1;
+                                        })))
                         .then(Commands.literal("clear").executes(ctx -> { Hud.clearList(); Chat.ok("Shopping list cleared."); return 1; }))
                         .then(Commands.literal("add")
                                 .then(Commands.argument("item", StringArgumentType.greedyString())
@@ -164,20 +189,33 @@ final class AskHandler {
         return builder.buildFuture();
     }
 
-    /** Tab auto-complete for item IDs (used by craft, list add, and jei). */
+    /** Tab auto-complete for item IDs (prioritizes startsWith matches over contains matches). */
     private static CompletableFuture<Suggestions> suggestItems(SuggestionsBuilder builder, boolean craftableOnly) {
         try {
             Searcher s = IndexManager.searcher;
             if (s == null) return builder.buildFuture();
             String rem = builder.getRemainingLowerCase().trim();
-            int added = 0;
+            List<String> prefix = new ArrayList<>();
+            List<String> contains = new ArrayList<>();
             for (ItemEntry e : s.entries) {
                 if (craftableOnly && e.craftIds.isEmpty()) continue;
-                if (rem.isEmpty() || e.id.toLowerCase(Locale.ROOT).contains(rem) || e.name.toLowerCase(Locale.ROOT).contains(rem)) {
-                    builder.suggest(e.id);
-                    if (++added >= 40) break;
+                if (rem.isEmpty()) {
+                    prefix.add(e.id);
+                    if (prefix.size() >= 40) break;
+                    continue;
+                }
+                String idL = e.id.toLowerCase(Locale.ROOT);
+                String pathL = e.path().toLowerCase(Locale.ROOT);
+                String nameL = e.name.toLowerCase(Locale.ROOT);
+                if (idL.startsWith(rem) || pathL.startsWith(rem) || nameL.startsWith(rem)) {
+                    if (prefix.size() < 40) prefix.add(e.id);
+                } else if (idL.contains(rem) || nameL.contains(rem)) {
+                    if (contains.size() < 40) contains.add(e.id);
                 }
             }
+            int added = 0;
+            for (String id : prefix) { builder.suggest(id); if (++added >= 40) break; }
+            for (String id : contains) { if (added >= 40) break; builder.suggest(id); added++; }
         } catch (Throwable t) {
             Log.warn("Item autocomplete failed: " + t);
         }
@@ -201,18 +239,21 @@ final class AskHandler {
         Chat.line("  Alt+G                    What is this? (held item, block, or hovered slot)", ChatFormatting.GRAY);
         Chat.line("  Alt+C                    Copy item ID (hovered inventory/JEI slot, held item, or block)", ChatFormatting.GRAY);
         Chat.line("  Alt+O                    Open Goals GUI (or /aichatty goal gui)", ChatFormatting.GRAY);
+        Chat.line("  Alt+L                    Open Shopping Lists GUI (or /aichatty list gui)", ChatFormatting.GRAY);
+        Chat.line("  Alt+H                    Open AI Chat History GUI (or /aichatty history)", ChatFormatting.GRAY);
         Chat.line("  /aichatty mod <name>     beginner guide for a mod (with tab autocomplete)", ChatFormatting.GRAY);
         Chat.line("  /aichatty craft <item>   one-click craft from your inventory", ChatFormatting.GRAY);
-        Chat.line("  /aichatty list [add|clear]  HUD shopping list tracker", ChatFormatting.GRAY);
-        Chat.line("  /aichatty cost | goal | status | find | jei | index [stop] | reload | clear", ChatFormatting.GRAY);
+        Chat.line("  /aichatty uses <item>    see what recipes use an item", ChatFormatting.GRAY);
+        Chat.line("  /aichatty list [gui|add|remove|hud|clear]  HUD shopping lists", ChatFormatting.GRAY);
+        Chat.line("  /aichatty cost | cancel | goal | status | find | jei | index [stop] | reload | clear", ChatFormatting.GRAY);
         Chat.blank();
     }
 
     static void reload() {
         Config c = Config.load();
-        LlmClient.webMode = 0;
-        Chat.ok("Config reloaded. Model: " + c.model + ", key: " + c.maskedKey() + ", web search: " + c.webSearchMode
-                + ", embeddings: " + c.embedModel);
+        LlmClient.resetMode();
+        Chat.ok("Config reloaded. Model: " + c.model + ", mode: " + c.apiMode + ", key: " + c.maskedKey()
+                + ", web search: " + c.webSearchMode + ", embeddings: " + c.embedModel);
         for (String p : c.problems) Chat.warn("Config: " + p);
     }
 
@@ -281,15 +322,34 @@ final class AskHandler {
         }
         Hud.recount();
         Chat.blank();
-        Chat.info("Shopping lists:");
+        Chat.info("Shopping lists (press Alt+L for GUI):");
+        int idx = 1;
         for (Hud.ShoppingList list : Hud.LISTS) {
-            Chat.line("  " + list.itemName + ":", ChatFormatting.GOLD);
+            Chat.line("  #" + (idx++) + " " + list.displayTitle() + ":", ChatFormatting.GOLD);
             for (Hud.Need n : list.needs) {
-                Chat.line("    " + (n.have >= n.need ? "[x] " : "[ ] ") + n.label + "  " + n.have + "/" + n.need,
+                Chat.line("    " + (n.have >= n.need ? "[\u2713] " : "[ ] ") + n.label + "  " + n.have + "/" + n.need,
                         n.have >= n.need ? ChatFormatting.GREEN : ChatFormatting.WHITE);
             }
         }
         Chat.blank();
+    }
+
+    static void uses(String raw) {
+        String t = raw.trim();
+        if (JeiGate.loaded()) {
+            JeiGate.show(t, true);
+            return;
+        }
+        Searcher s = IndexManager.searcher;
+        if (s == null) { Chat.warn("Item index isn't ready yet."); return; }
+        ItemEntry e = s.get(t);
+        if (e == null) e = s.findByName(t);
+        if (e == null) {
+            var hits = s.search(t, 1).hits;
+            if (!hits.isEmpty()) e = hits.get(0);
+        }
+        if (e != null) Chat.itemUsesCard(e);
+        else Chat.warn("Unknown item: " + t);
     }
 
     static void jei(String raw) {

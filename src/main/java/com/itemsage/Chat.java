@@ -96,12 +96,39 @@ final class Chat {
         return Component.literal(" [+List]").withStyle(st);
     }
 
-    /** [Craft] and [+List] buttons for an item, as one component. */
+    private static MutableComponent usesButton(String id) {
+        Style st = Style.EMPTY.withColor(ChatFormatting.LIGHT_PURPLE).withBold(true)
+                .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/aichatty uses " + id))
+                .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT,
+                        Component.literal("Show what you can craft using this item")));
+        return Component.literal(" [Uses]").withStyle(st);
+    }
+
+    /** [Craft], [+List], and [Uses] buttons for an item, as one component. */
     private static MutableComponent buttons(ItemEntry e) {
         MutableComponent b = Component.literal("");
         if (!e.craftIds.isEmpty()) b.append(craftButton(e.id));
         if (!e.recipeIds.isEmpty()) b.append(listButton(e.id));
+        if (e.usedInCount > 0) b.append(usesButton(e.id));
         return b;
+    }
+
+    /** Shows what recipes use an item right in chat (fallback when JEI is not installed). */
+    static void itemUsesCard(ItemEntry e) {
+        safe(() -> {
+            blank();
+            send(Component.literal(e.name + " — Used In (" + e.usedInCount + " recipes): ").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD)
+                    .append(idComponent(e.id)));
+            if (e.usedIn.isEmpty()) {
+                line("  Not used in any known recipes.", ChatFormatting.GRAY);
+            } else {
+                for (String u : e.usedIn) line("  \u2022 " + u, ChatFormatting.WHITE);
+                if (e.usedInCount > e.usedIn.size()) {
+                    line("  ...and " + (e.usedInCount - e.usedIn.size()) + " more recipes.", ChatFormatting.GRAY);
+                }
+            }
+            blank();
+        });
     }
 
     static void modChoice(String name, String modId) {

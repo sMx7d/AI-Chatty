@@ -20,6 +20,7 @@ public class ItemSage {
         Log.info("AI Chatty starting");
         Config c = Config.load();
         Goals.load();
+        Hud.loadSaved();
         NeoForge.EVENT_BUS.register(ClientEvents.class);
         modBus.addListener(ItemSage::registerKeys);
         modBus.addListener(ItemSage::registerLayers);
@@ -34,6 +35,8 @@ public class ItemSage {
             e.register(Keys.IDENTIFY);
             e.register(Keys.GOALS);
             e.register(Keys.COPY_ID);
+            e.register(Keys.SHOPPING);
+            e.register(Keys.HISTORY);
         } catch (Throwable t) { Log.error("Could not register key binding", t); }
     }
 

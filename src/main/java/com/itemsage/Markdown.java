@@ -6,6 +6,8 @@ import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,6 +26,11 @@ final class Markdown {
     private static final Pattern RAW_URL = Pattern.compile("(?i)(?:https?://|www\\.)\\S+");
     private static final Pattern DOMAIN_ONLY = Pattern.compile("(?i)^(?:https?://)?(?:www\\.)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?:/\\S*)?$");
     static final Pattern ID = Pattern.compile("(?<![a-z0-9_.:/-])[a-z0-9_.-]+:[a-z0-9_./-]+");
+    private static final Set<String> COMMON_WORDS = Set.of(
+            "air", "water", "lava", "fire", "light", "ice", "snow", "sand", "dirt", "stone", "wood", "glass",
+            "book", "paper", "map", "clock", "door", "bed", "bowl", "chest", "cake", "bread", "apple", "egg",
+            "milk", "bone", "coal", "clay", "gold", "iron", "copper", "lead", "sign", "boat", "rail", "bow",
+            "arrow", "stick", "string", "oil", "seed", "wheat", "sugar", "wool", "leather", "feather", "flint");
 
     private Markdown() {}
 
@@ -142,7 +149,7 @@ final class Markdown {
         appendWithItemNames(out, text.substring(last), style, s, ids);
     }
 
-    /** Matches multi-word item names (2-4 words) in plain text and makes them clickable. */
+    /** Matches item names (1-4 words, including plurals) in plain text and makes them clickable. */
     private static void appendWithItemNames(MutableComponent out, String text, Style style, Searcher s, List<String> ids) {
         if (text.isEmpty()) return;
         if (s == null) {
@@ -168,15 +175,28 @@ final class Markdown {
                 words++;
                 if (pos < len && text.charAt(pos) != ' ') break;
             }
+            if (words == 0) { i++; continue; }
+            String firstWord = text.substring(wordStarts[0], wordEnds[0]);
             ItemEntry matched = null;
             int matchedEnd = -1;
-            for (int w = words; w >= 2; w--) {
-                String candidate = text.substring(i, wordEnds[w - 1]);
-                ItemEntry e = s.findByName(candidate);
-                if (e != null) {
-                    matched = e;
-                    matchedEnd = wordEnds[w - 1];
-                    break;
+            if (s.hasFirstWord(firstWord)) {
+                for (int w = words; w >= 2; w--) {
+                    String candidate = text.substring(i, wordEnds[w - 1]);
+                    ItemEntry e = s.findByName(candidate);
+                    if (e != null) {
+                        matched = e;
+                        matchedEnd = wordEnds[w - 1];
+                        break;
+                    }
+                }
+                // Also match capitalized single-word item names (e.g. Furnace, Piston, Hopper) while skipping common English words
+                if (matched == null && Character.isUpperCase(firstWord.charAt(0)) && firstWord.length() >= 4
+                        && !COMMON_WORDS.contains(firstWord.toLowerCase(Locale.ROOT))) {
+                    ItemEntry e = s.findByName(firstWord);
+                    if (e != null && (!e.craftIds.isEmpty() || !e.recipeIds.isEmpty())) {
+                        matched = e;
+                        matchedEnd = wordEnds[0];
+                    }
                 }
             }
             if (matched != null) {

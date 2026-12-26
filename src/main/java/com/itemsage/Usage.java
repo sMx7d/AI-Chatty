@@ -6,7 +6,7 @@ import com.google.gson.JsonObject;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Counts tokens and web searches used this session (until the game is closed) for /itemsage cost. */
+/** Counts tokens and web searches used this session (until the game is closed) for /aichatty cost. */
 final class Usage {
     static final AtomicLong IN = new AtomicLong(), OUT = new AtomicLong(), REQUESTS = new AtomicLong(),
             WEB = new AtomicLong(), CACHE_HITS = new AtomicLong();

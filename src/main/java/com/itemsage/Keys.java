@@ -20,5 +20,13 @@ final class Keys {
     static final KeyMapping COPY_ID = new KeyMapping("key.aichatty.copy_id", KeyConflictContext.UNIVERSAL,
             KeyModifier.ALT, InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_C, "key.categories.aichatty");
 
+    /** Alt+L by default. Opens the Shopping Lists GUI. */
+    static final KeyMapping SHOPPING = new KeyMapping("key.aichatty.shopping", KeyConflictContext.IN_GAME,
+            KeyModifier.ALT, InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_L, "key.categories.aichatty");
+
+    /** Alt+H by default. Opens the AI Chat History GUI. */
+    static final KeyMapping HISTORY = new KeyMapping("key.aichatty.history", KeyConflictContext.IN_GAME,
+            KeyModifier.ALT, InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_H, "key.categories.aichatty");
+
     private Keys() {}
 }

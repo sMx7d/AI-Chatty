@@ -106,10 +106,24 @@ final class CraftHelper {
     static void fromScreen(AbstractContainerMenu menu) {
         Minecraft mc = Minecraft.getInstance();
         String rid = targetRecipeId;
-        if (mc.level == null || mc.gameMode == null || rid == null) return;
+        if (mc.level == null || mc.gameMode == null || mc.player == null || rid == null) return;
         ResourceLocation rl = ResourceLocation.tryParse(rid);
         Optional<RecipeHolder<?>> h = rl == null ? Optional.empty() : mc.level.getRecipeManager().byKey(rl);
-        if (h.isEmpty()) { Chat.warn("That recipe is no longer available."); return; }
+        if (h.isEmpty()) {
+            Chat.warn("That recipe is no longer available.");
+            clear();
+            return;
+        }
+        Plan p = plan(mc.player, h.get());
+        if (!p.missing().isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, Integer> m : p.missing().entrySet()) {
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(m.getValue()).append("x ").append(m.getKey());
+            }
+            Chat.warn("Missing ingredients for " + (targetName == null ? "item" : targetName) + ": " + sb);
+            return;
+        }
         if (menu instanceof RecipeBookMenu<?, ?> rbm) place(rbm, h.get(), targetName == null ? "item" : targetName);
     }
 
@@ -141,6 +155,8 @@ final class CraftHelper {
             mc.gameMode.handleInventoryMouseClick(m.containerId, pendingSlot, 0, ClickType.QUICK_MOVE, mc.player);
             Chat.ok("Crafted " + pendingName + "!");
             pendingTicks = -1;
+            targetRecipeId = null;
+            targetName = null;
         } else if (++pendingTicks > 30) {
             pendingTicks = -1;
             Chat.warn("The crafting grid didn't produce " + pendingName + ". The recipe may not be unlocked in your "

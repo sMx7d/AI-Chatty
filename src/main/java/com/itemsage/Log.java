@@ -14,7 +14,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 
-/** Logs to the normal game log AND to logs/itemsage.log. Never logs the API key. */
+/** Logs to the normal game log AND to logs/aichatty.log. Never logs API keys. */
 public final class Log {
     private static final Logger LOG = LogUtils.getLogger();
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -53,8 +53,11 @@ public final class Log {
         if (s == null) return "";
         String out = s;
         String sec = secret;
-        if (sec.length() > 8) out = out.replace(sec, "***");
-        return out.replaceAll("sk-[A-Za-z0-9_\\-]{10,}", "sk-***");
+        if (sec.length() > 6) out = out.replace(sec, "***");
+        out = out.replaceAll("(?i)(Bearer\\s+)[A-Za-z0-9._\\-]{8,}", "$1***");
+        out = out.replaceAll("\\b(?:sk|gsk|xai|or)-[A-Za-z0-9_\\-]{10,}", "***");
+        out = out.replaceAll("\\bAIza[A-Za-z0-9_\\-]{20,}", "AIza***");
+        return out;
     }
 
     private static synchronized void write(String level, String msg, Throwable t) {

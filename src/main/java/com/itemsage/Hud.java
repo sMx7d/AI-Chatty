@@ -1,28 +1,46 @@
 package com.itemsage;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
+import net.neoforged.fml.loading.FMLPaths;
 
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * In-game HUD overlays:
+ * In-game HUD overlays + persistent per-item shopping lists (with Direct and Recursive Raw Materials modes):
  * - Separate per-item shopping lists (top-left)
- * - Persistent active Goals panel (top-right, toggled from Goals GUI)
+ * - Persistent active Goals panel (top-right, auto-shifts below potion icons!)
  * - Hover / copy toast banner (top-center on screens)
  */
 final class Hud {
@@ -30,6 +48,7 @@ final class Hud {
     private static final int CARD_BORDER = 0x88334155;
     private static final int ACCENT_GOLD = 0xFFF59E0B;
     private static final int ACCENT_AQUA = 0xFF38BDF8;
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     static final class Need {
         final String label;
@@ -41,14 +60,31 @@ final class Hud {
     }
 
     static final class ShoppingList {
-        final String itemName;
+        final String itemId;
+        final String baseName;
+        volatile int crafts;
+        volatile boolean rawMode;
         final List<Need> needs = new CopyOnWriteArrayList<>();
         volatile boolean allDone;
 
-        ShoppingList(String itemName) { this.itemName = itemName; }
+        ShoppingList(String itemId, String baseName, int crafts, boolean rawMode) {
+            this.itemId = itemId;
+            this.baseName = baseName;
+            this.crafts = crafts;
+            this.rawMode = rawMode;
+        }
+
+        String displayTitle() {
+            return baseName + (crafts > 1 ? " x" + crafts : "") + (rawMode ? " [Raw]" : "");
+        }
     }
 
+    private record SavedList(String itemId, int crafts, boolean rawMode) {}
+
     static final List<ShoppingList> LISTS = new CopyOnWriteArrayList<>();
+    private static final List<SavedList> SAVED = new ArrayList<>();
+    private static volatile boolean shoppingHudVisible = true;
+    private static boolean loadedSaved = false;
     private static int tick;
 
     static volatile String toast;
@@ -56,40 +92,239 @@ final class Hud {
 
     private Hud() {}
 
+    private static Path file() {
+        return FMLPaths.GAMEDIR.get().resolve("aichatty").resolve("shopping_lists.json");
+    }
+
+    static synchronized void loadSaved() {
+        if (loadedSaved) return;
+        loadedSaved = true;
+        SAVED.clear();
+        shoppingHudVisible = true;
+        Path f = file();
+        if (!Files.exists(f)) return;
+        try (Reader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            JsonElement rootEl = JsonParser.parseReader(r);
+            if (!rootEl.isJsonObject()) return;
+            JsonObject root = rootEl.getAsJsonObject();
+            if (root.has("hudVisible") && root.get("hudVisible").isJsonPrimitive()) {
+                shoppingHudVisible = root.get("hudVisible").getAsBoolean();
+            }
+            if (root.has("lists") && root.get("lists").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("lists")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    String id = LlmClient.str(o, "itemId");
+                    int crafts = o.has("crafts") ? Math.max(1, Math.min(999, o.get("crafts").getAsInt())) : 1;
+                    boolean raw = o.has("rawMode") && o.get("rawMode").isJsonPrimitive() && o.get("rawMode").getAsBoolean();
+                    if (!id.isEmpty()) SAVED.add(new SavedList(id, crafts, raw));
+                }
+            }
+        } catch (Exception e) {
+            Log.warn("Could not read shopping_lists.json: " + e);
+        }
+    }
+
+    private static synchronized void persist() {
+        try {
+            Path f = file();
+            Files.createDirectories(f.getParent());
+            JsonObject root = new JsonObject();
+            root.addProperty("hudVisible", shoppingHudVisible);
+            JsonArray arr = new JsonArray();
+            for (ShoppingList list : LISTS) {
+                JsonObject o = new JsonObject();
+                o.addProperty("itemId", list.itemId);
+                o.addProperty("crafts", list.crafts);
+                o.addProperty("rawMode", list.rawMode);
+                arr.add(o);
+            }
+            root.add("lists", arr);
+            Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
+            try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) { GSON.toJson(root, w); }
+            try {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException ex) {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            Log.warn("Could not save shopping_lists.json: " + e);
+        }
+    }
+
+    /** Restores saved shopping lists once the world's Searcher is ready. */
+    static void rebuildFromSaved(Searcher s) {
+        loadSaved();
+        if (SAVED.isEmpty() || !LISTS.isEmpty()) return;
+        Minecraft.getInstance().execute(() -> {
+            for (SavedList sl : new ArrayList<>(SAVED)) {
+                ItemEntry e = s.get(sl.itemId());
+                if (e != null) addOrUpdate(e, sl.crafts(), sl.rawMode(), false);
+            }
+        });
+    }
+
+    static boolean isShoppingHudVisible() {
+        loadSaved();
+        return shoppingHudVisible;
+    }
+
+    static boolean toggleShoppingHudVisible() {
+        loadSaved();
+        shoppingHudVisible = !shoppingHudVisible;
+        persist();
+        return shoppingHudVisible;
+    }
+
     // ---------- shopping list (main thread) ----------
 
     static String addFor(ItemEntry e, int crafts) {
+        return addOrUpdate(e, crafts, false, true);
+    }
+
+    private static String addOrUpdate(ItemEntry e, int crafts, boolean rawMode, boolean save) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return "Join a world first.";
+        List<Need> needs = buildNeeds(mc, e, crafts, rawMode);
+        if (needs == null) return e.name + " has no recipe I can read in this world.";
+        if (needs.isEmpty()) return e.name + " has no ingredients to list.";
+
+        // Prevent duplicate card for the same item: update existing card instead
+        for (ShoppingList existing : LISTS) {
+            if (existing.itemId.equals(e.id)) {
+                existing.crafts = Math.max(1, Math.min(999, crafts));
+                existing.rawMode = rawMode;
+                existing.needs.clear();
+                existing.needs.addAll(needs);
+                existing.allDone = false;
+                recount();
+                if (save) persist();
+                return "Updated shopping list for " + existing.displayTitle() + " on your HUD (top-left).";
+            }
+        }
+
+        ShoppingList list = new ShoppingList(e.id, e.name, Math.max(1, Math.min(999, crafts)), rawMode);
+        list.needs.addAll(needs);
+        LISTS.add(list);
+        while (LISTS.size() > 8) LISTS.remove(0);
+        recount();
+        if (save) persist();
+        return "Pinned a separate shopping list for " + list.displayTitle() + " to your HUD (top-left).";
+    }
+
+    static boolean removeList(int index) {
+        if (index < 0 || index >= LISTS.size()) return false;
+        LISTS.remove(index);
+        persist();
+        return true;
+    }
+
+    static void setCrafts(int index, int crafts) {
+        if (index < 0 || index >= LISTS.size()) return;
+        ShoppingList list = LISTS.get(index);
+        int clamped = Math.max(1, Math.min(999, crafts));
+        Searcher s = IndexManager.searcher;
+        ItemEntry e = s == null ? null : s.get(list.itemId);
+        Minecraft mc = Minecraft.getInstance();
+        if (e == null || mc.level == null) return;
+        List<Need> rebuilt = buildNeeds(mc, e, clamped, list.rawMode);
+        if (rebuilt == null || rebuilt.isEmpty()) return;
+        list.crafts = clamped;
+        list.needs.clear();
+        list.needs.addAll(rebuilt);
+        list.allDone = false;
+        recount();
+        persist();
+    }
+
+    static void toggleRawMode(int index) {
+        if (index < 0 || index >= LISTS.size()) return;
+        ShoppingList list = LISTS.get(index);
+        boolean nextRaw = !list.rawMode;
+        Searcher s = IndexManager.searcher;
+        ItemEntry e = s == null ? null : s.get(list.itemId);
+        Minecraft mc = Minecraft.getInstance();
+        if (e == null || mc.level == null) return;
+        List<Need> rebuilt = buildNeeds(mc, e, list.crafts, nextRaw);
+        if (rebuilt == null || rebuilt.isEmpty()) return;
+        list.rawMode = nextRaw;
+        list.needs.clear();
+        list.needs.addAll(rebuilt);
+        list.allDone = false;
+        recount();
+        persist();
+    }
+
+    private static List<Need> buildNeeds(Minecraft mc, ItemEntry e, int crafts, boolean rawMode) {
         List<String> ids = !e.craftIds.isEmpty() ? e.craftIds : e.recipeIds;
-        if (ids.isEmpty()) return e.name + " has no recipe I can read.";
+        if (ids.isEmpty()) return null;
         ResourceLocation rl = ResourceLocation.tryParse(ids.get(0));
         Optional<RecipeHolder<?>> h = rl == null ? Optional.empty() : mc.level.getRecipeManager().byKey(rl);
-        if (h.isEmpty()) return "That recipe isn't available in this world.";
+        if (h.isEmpty()) return null;
 
         Map<String, Integer> counts = new LinkedHashMap<>();
         Map<String, Ingredient> ingByLabel = new LinkedHashMap<>();
-        for (Ingredient ing : h.get().value().getIngredients()) {
-            if (ing.isEmpty()) continue;
-            ItemStack[] o = ing.getItems();
-            if (o.length == 0) continue;
-            String label = o[0].getHoverName().getString() + (o.length > 1 ? " (or similar)" : "");
-            counts.merge(label, 1, Integer::sum);
-            ingByLabel.putIfAbsent(label, ing);
+
+        if (!rawMode) {
+            for (Ingredient ing : h.get().value().getIngredients()) {
+                if (ing.isEmpty()) continue;
+                ItemStack[] o = ing.getItems();
+                if (o.length == 0) continue;
+                String label = o[0].getHoverName().getString() + (o.length > 1 ? " (or similar)" : "");
+                counts.merge(label, crafts, Integer::sum);
+                ingByLabel.putIfAbsent(label, ing);
+            }
+        } else {
+            Set<String> visited = new HashSet<>();
+            visited.add(e.id);
+            accumulateRaw(mc, IndexManager.searcher, h.get().value(), crafts, 0, visited, counts, ingByLabel);
         }
-        if (counts.isEmpty()) return e.name + " has no ingredients to list.";
-        ShoppingList list = new ShoppingList(e.name + (crafts > 1 ? " x" + crafts : ""));
+
+        List<Need> out = new ArrayList<>();
         for (Map.Entry<String, Integer> en : counts.entrySet()) {
-            list.needs.add(new Need(en.getKey(), ingByLabel.get(en.getKey()), en.getValue() * crafts));
+            out.add(new Need(en.getKey(), ingByLabel.get(en.getKey()), en.getValue()));
         }
-        LISTS.add(list);
-        while (LISTS.size() > 5) LISTS.remove(0);
-        recount();
-        return "Pinned a separate shopping list for " + crafts + "x " + e.name + " to your HUD (top-left).";
+        return out;
+    }
+
+    /** Recursively breaks down crafting recipes into raw materials with cycle protection (max depth 6). */
+    private static void accumulateRaw(Minecraft mc, Searcher s, Recipe<?> recipe, int times, int depth,
+                                      Set<String> visited, Map<String, Integer> counts, Map<String, Ingredient> ingByLabel) {
+        for (Ingredient ing : recipe.getIngredients()) {
+            if (ing.isEmpty()) continue;
+            ItemStack[] opts = ing.getItems();
+            if (opts.length == 0) continue;
+            String firstId = BuiltInRegistries.ITEM.getKey(opts[0].getItem()).toString();
+            boolean expanded = false;
+            if (depth < 6 && s != null && !visited.contains(firstId) && opts.length <= 2) {
+                ItemEntry sub = s.get(firstId);
+                if (sub != null && !sub.craftIds.isEmpty()) {
+                    ResourceLocation rl = ResourceLocation.tryParse(sub.craftIds.get(0));
+                    Optional<RecipeHolder<?>> sh = rl == null ? Optional.empty() : mc.level.getRecipeManager().byKey(rl);
+                    if (sh.isPresent()) {
+                        Recipe<?> subRecipe = sh.get().value();
+                        ItemStack res = subRecipe.getResultItem(mc.level.registryAccess());
+                        int outCount = Math.max(1, res.getCount());
+                        int subTimes = (times + outCount - 1) / outCount;
+                        visited.add(firstId);
+                        accumulateRaw(mc, s, subRecipe, subTimes, depth + 1, visited, counts, ingByLabel);
+                        visited.remove(firstId);
+                        expanded = true;
+                    }
+                }
+            }
+            if (!expanded) {
+                String label = opts[0].getHoverName().getString() + (opts.length > 1 ? " (or similar)" : "");
+                counts.merge(label, times, Integer::sum);
+                ingByLabel.putIfAbsent(label, ing);
+            }
+        }
     }
 
     static void clearList() {
         LISTS.clear();
+        SAVED.clear();
+        persist();
     }
 
     /** Summary of the current HUD shopping lists for AI context. */
@@ -99,7 +334,7 @@ final class Hud {
         int li = 0;
         for (ShoppingList list : LISTS) {
             if (li++ > 0) sb.append(" | ");
-            sb.append(list.itemName).append(": ");
+            sb.append(list.displayTitle()).append(": ");
             int i = 0;
             for (Need n : list.needs) {
                 if (i++ > 0) sb.append(", ");
@@ -136,7 +371,7 @@ final class Hud {
             }
             if (all && !list.allDone) {
                 list.allDone = true;
-                Chat.ok("Shopping list complete for " + list.itemName + ": you have everything. Use [Craft] to make it!");
+                Chat.ok("Shopping list complete for " + list.displayTitle() + ": you have everything. Use [Craft] to make it!");
             } else if (!all) {
                 list.allDone = false;
             }
@@ -152,14 +387,14 @@ final class Hud {
             if (mc.options.hideGui) return;
             Font f = mc.font;
             renderShoppingLists(g, f);
-            renderGoalsCard(g, f, mc.getWindow().getGuiScaledWidth());
+            renderGoalsCard(g, f, mc, mc.getWindow().getGuiScaledWidth());
         } catch (Throwable t) {
             Log.error("HUD render failed", t);
         }
     }
 
     private static void renderShoppingLists(GuiGraphics g, Font f) {
-        if (LISTS.isEmpty()) return;
+        if (!isShoppingHudVisible() || LISTS.isEmpty()) return;
         int x = 8, y = 8;
         int pad = 6;
         int lineH = f.lineHeight + 2;
@@ -168,7 +403,7 @@ final class Hud {
 
         for (ShoppingList list : LISTS) {
             if (shownTotal >= 14) break;
-            String title = clip(f, list.itemName, maxLabelW + 34);
+            String title = clip(f, list.displayTitle(), maxLabelW + 34);
             List<String> lefts = new ArrayList<>();
             List<String> rights = new ArrayList<>();
             List<Integer> colors = new ArrayList<>();
@@ -212,7 +447,7 @@ final class Hud {
         }
     }
 
-    private static void renderGoalsCard(GuiGraphics g, Font f, int screenWidth) {
+    private static void renderGoalsCard(GuiGraphics g, Font f, Minecraft mc, int screenWidth) {
         if (!Goals.isHudVisible()) return;
         List<String> active = Goals.all();
         if (active.isEmpty()) return;
@@ -240,7 +475,9 @@ final class Hud {
         int cardW = contentW + pad * 2 + 2;
         int cardH = pad + lineH + 3 + rows.size() * lineH + pad - 2;
         int x = Math.max(8, screenWidth - cardW - 8);
-        int y = 8;
+        // Shift below vanilla potion effect icons (top-right) when player has active effects
+        boolean hasEffects = mc.player != null && !mc.player.getActiveEffects().isEmpty();
+        int y = hasEffects ? 58 : 8;
 
         drawCard(g, x, y, cardW, cardH, ACCENT_AQUA);
         g.drawString(f, header, x + pad + 2, y + pad, 0x38BDF8, true);

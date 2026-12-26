@@ -1,11 +1,25 @@
 package com.itemsage;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import net.minecraft.client.Minecraft;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforgespi.language.IModInfo;
 
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -13,11 +27,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Owns the item index: scans the game (main thread, sliced), then embeds on a background thread.
- * Keyword search works as soon as the scan ends; semantic search improves as embedding progresses.
+ * Owns the item index: caches scanned game items/recipes on disk keyed by modpack+recipe fingerprint,
+ * scans the game (main thread, sliced) when needed, then embeds on a background thread.
  */
 final class IndexManager {
     enum State { NONE, DUMPING, EMBEDDING, READY }
+
+    private static final Gson GSON = new GsonBuilder().create();
 
     static volatile State state = State.NONE;
     static volatile Searcher searcher;
@@ -31,6 +47,7 @@ final class IndexManager {
     private static int progressTick = 0;
     private static volatile VectorStore active;
     private static volatile boolean stopRequested = false;
+    private static volatile String activeFingerprint = "";
 
     static final ExecutorService POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "AIChatty-Index");
@@ -40,7 +57,6 @@ final class IndexManager {
     });
 
     static {
-        // If the game is closed mid-build, keep what we have so far.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             VectorStore s = active;
             if (s != null && state == State.EMBEDDING) {
@@ -55,7 +71,25 @@ final class IndexManager {
         return FMLPaths.GAMEDIR.get().resolve("aichatty").resolve("vectors_" + model.replaceAll("[^A-Za-z0-9._-]", "_") + ".bin");
     }
 
+    private static Path itemCachePath() {
+        return FMLPaths.GAMEDIR.get().resolve("aichatty").resolve("items_cache.json");
+    }
+
     static boolean busy() { return state == State.DUMPING || state == State.EMBEDDING; }
+
+    private static String fingerprint(Minecraft mc) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            List<IModInfo> mods = new ArrayList<>(ModList.get().getMods());
+            mods.sort(Comparator.comparing(IModInfo::getModId));
+            for (IModInfo m : mods) {
+                sb.append(m.getModId()).append('=').append(m.getVersion()).append(';');
+            }
+        } catch (Throwable ignored) {}
+        int recipes = mc.level != null ? mc.level.getRecipeManager().getRecipes().size() : 0;
+        sb.append("recipes=").append(recipes);
+        return Integer.toHexString(sb.toString().hashCode()) + "_" + recipes;
+    }
 
     // ---------- main-thread entry points ----------
 
@@ -70,15 +104,34 @@ final class IndexManager {
             return;
         }
         if (wipeCache) {
-            try { Files.deleteIfExists(cachePath(Config.cur.embedModel)); } catch (Exception e) { Log.warn("Could not delete cache: " + e); }
+            try { Files.deleteIfExists(cachePath(Config.cur.embedModel)); } catch (Exception e) { Log.warn("Could not delete vector cache: " + e); }
+            try { Files.deleteIfExists(itemCachePath()); } catch (Exception e) { Log.warn("Could not delete item cache: " + e); }
         }
+
+        stopRequested = false;
+        autoCountdown = -1;
+        reminderCountdown = -1;
+        degraded = null;
+        activeFingerprint = fingerprint(mc);
+
+        // Try fast disk cache first (instant startup when modpack + recipe count unchanged)
+        if (!wipeCache) {
+            Searcher cached = tryLoadItemCache(activeFingerprint);
+            if (cached != null) {
+                searcher = cached;
+                state = State.EMBEDDING;
+                embedDone = 0;
+                embedTotal = 0;
+                Hud.rebuildFromSaved(cached);
+                Chat.ok("Loaded " + cached.entries.size() + " items and " + cached.recipeCount + " recipes from cache instantly!");
+                POOL.submit(() -> embedAll(cached));
+                return;
+            }
+        }
+
         try {
-            stopRequested = false;
-            autoCountdown = -1;
-            reminderCountdown = -1;
             dumper = new Dumper(mc);
             state = State.DUMPING;
-            degraded = null;
             progressTick = 0;
             Chat.info("Scanning " + dumper.totalItems() + " items and " + dumper.totalRecipes + " recipes... (run /aichatty stop to cancel)");
         } catch (Throwable t) {
@@ -122,11 +175,15 @@ final class IndexManager {
     static void onLogout() {
         autoCountdown = -1;
         reminderCountdown = -1;
+        stopRequested = true;
         if (dumper != null) {
             dumper = null;
-            state = searcher == null ? State.NONE : State.READY;
             Log.warn("Scan cancelled because you left the world.");
         }
+        // Reset searcher on world switch so another world/server's Datapacks/KubeJS recipes are never stale
+        searcher = null;
+        state = State.NONE;
+        degraded = null;
     }
 
     static void onTick() {
@@ -157,15 +214,113 @@ final class IndexManager {
 
     private static void finishScan(Dumper d) {
         List<ItemEntry> entries = d.entries();
+        int recipeCount = d.recipesRead - d.recipesSkipped;
         Log.info("Scan done: " + entries.size() + " items, " + d.recipesRead + " recipes (" + d.recipesSkipped
                 + " skipped), " + d.itemFailures + " items with unreadable details.");
-        Searcher s = new Searcher(entries, d.recipesRead - d.recipesSkipped);
+        Searcher s = new Searcher(entries, recipeCount);
         searcher = s;
         state = State.EMBEDDING;
         embedDone = 0;
         embedTotal = 0;
+        Hud.rebuildFromSaved(s);
         Chat.ok("Scan complete: " + entries.size() + " items, " + s.recipeCount + " recipes. Keyword search is ready.");
-        POOL.submit(() -> embedAll(s));
+        final String fp = activeFingerprint;
+        POOL.submit(() -> {
+            saveItemCache(fp, entries, recipeCount);
+            embedAll(s);
+        });
+    }
+
+    // ---------- fast disk cache for scanned items & recipes ----------
+
+    private static void saveItemCache(String fp, List<ItemEntry> entries, int recipeCount) {
+        try {
+            Path f = itemCachePath();
+            Files.createDirectories(f.getParent());
+            JsonObject root = new JsonObject();
+            root.addProperty("fingerprint", fp);
+            root.addProperty("recipeCount", recipeCount);
+            JsonArray arr = new JsonArray();
+            for (ItemEntry e : entries) {
+                JsonObject o = new JsonObject();
+                o.addProperty("id", e.id);
+                o.addProperty("name", e.name);
+                o.addProperty("modId", e.modId);
+                o.addProperty("mod", e.mod);
+                if (!e.tooltip.isEmpty()) o.addProperty("tooltip", e.tooltip);
+                if (!e.tags.isEmpty()) o.add("tags", strArr(e.tags));
+                if (!e.madeFrom.isEmpty()) o.add("madeFrom", strArr(e.madeFrom));
+                if (!e.usedIn.isEmpty()) o.add("usedIn", strArr(e.usedIn));
+                if (!e.recipeIds.isEmpty()) o.add("recipeIds", strArr(e.recipeIds));
+                if (!e.craftIds.isEmpty()) o.add("craftIds", strArr(e.craftIds));
+                o.addProperty("mfc", e.madeFromCount);
+                o.addProperty("uic", e.usedInCount);
+                arr.add(o);
+            }
+            root.add("entries", arr);
+            Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
+            try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+                GSON.toJson(root, w);
+            }
+            try {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException ex) {
+                Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            Log.warn("Could not save item cache: " + e);
+        }
+    }
+
+    private static Searcher tryLoadItemCache(String expectedFp) {
+        Path f = itemCachePath();
+        if (!Files.exists(f)) return null;
+        try (Reader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            JsonElement rootEl = JsonParser.parseReader(r);
+            if (!rootEl.isJsonObject()) return null;
+            JsonObject root = rootEl.getAsJsonObject();
+            String fp = root.has("fingerprint") ? root.get("fingerprint").getAsString() : "";
+            if (!expectedFp.equals(fp)) return null;
+            int recipeCount = root.has("recipeCount") ? root.get("recipeCount").getAsInt() : 0;
+            JsonArray arr = root.getAsJsonArray("entries");
+            if (arr == null || arr.isEmpty()) return null;
+            List<ItemEntry> list = new ArrayList<>(arr.size());
+            for (JsonElement el : arr) {
+                if (!el.isJsonObject()) continue;
+                JsonObject o = el.getAsJsonObject();
+                ItemEntry e = new ItemEntry();
+                e.id = LlmClient.str(o, "id");
+                e.name = LlmClient.str(o, "name");
+                e.modId = LlmClient.str(o, "modId");
+                e.mod = LlmClient.str(o, "mod");
+                e.tooltip = LlmClient.str(o, "tooltip");
+                readStrArr(o, "tags", e.tags);
+                readStrArr(o, "madeFrom", e.madeFrom);
+                readStrArr(o, "usedIn", e.usedIn);
+                readStrArr(o, "recipeIds", e.recipeIds);
+                readStrArr(o, "craftIds", e.craftIds);
+                e.madeFromCount = o.has("mfc") ? o.get("mfc").getAsInt() : 0;
+                e.usedInCount = o.has("uic") ? o.get("uic").getAsInt() : 0;
+                list.add(e);
+            }
+            return new Searcher(list, recipeCount);
+        } catch (Exception e) {
+            Log.warn("Item cache unreadable, will re-scan: " + e);
+            return null;
+        }
+    }
+
+    private static JsonArray strArr(List<String> list) {
+        JsonArray a = new JsonArray();
+        for (String s : list) a.add(s);
+        return a;
+    }
+
+    private static void readStrArr(JsonObject o, String key, List<String> target) {
+        if (!o.has(key) || !o.get(key).isJsonArray()) return;
+        for (JsonElement el : o.getAsJsonArray(key)) {
+            if (!el.isJsonNull()) target.add(el.getAsString());
+        }
     }
 
     // ---------- background thread ----------
@@ -174,6 +329,10 @@ final class IndexManager {
         Config c = Config.cur;
         List<ItemEntry> entries = s.entries;
         try {
+            if (stopRequested) {
+                state = State.READY;
+                return;
+            }
             OllamaClient.ping();
 
             VectorStore store = VectorStore.load(cachePath(c.embedModel), c.embedModel);
@@ -259,7 +418,6 @@ final class IndexManager {
             put(store, batch, OllamaClient.embed(texts));
         } catch (ItemSageException ex) {
             if (ex.kind != ItemSageException.Kind.OLLAMA_ERROR || batch.size() == 1) throw ex;
-            // One bad document can break a whole batch. Retry one by one and skip the culprit.
             Log.warn("Batch failed (" + ex.getMessage() + "), retrying items individually");
             for (ItemEntry e : batch) {
                 try {

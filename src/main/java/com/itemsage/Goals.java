@@ -115,6 +115,16 @@ final class Goals {
         }
     }
 
+    static synchronized boolean edit(int index, String newText) {
+        load();
+        String t = newText == null ? "" : newText.trim();
+        if (t.isEmpty() || index < 0 || index >= GOALS.size()) return false;
+        Entry cur = GOALS.get(index);
+        GOALS.set(index, new Entry(ItemEntry.cut(t, 200), cur.done()));
+        save();
+        return true;
+    }
+
     static synchronized void remove(int index) {
         load();
         if (index >= 0 && index < GOALS.size()) {

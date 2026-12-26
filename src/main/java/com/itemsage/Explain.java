@@ -170,7 +170,7 @@ final class Explain {
         return e.id;
     }
 
-    // ---------- /itemsage mod <name> ----------
+    // ---------- /aichatty mod <name> ----------
 
     /** Mod ids whose id or display name matches the text (exact matches first). */
     static List<String> findMods(Searcher s, String query) {

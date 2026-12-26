@@ -3,11 +3,13 @@ package com.itemsage;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.recipebook.RecipeCollection;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.client.gui.screens.recipebook.RecipeCollection;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.crafting.RecipeHolder;
 
@@ -56,6 +58,33 @@ final class PlayerContext {
             invArr.add(names.get(sorted.get(i).getKey()) + " x" + sorted.get(i).getValue());
         }
         o.add("inventory", invArr);
+
+        // Include currently open chest/machine container if any
+        if (mc.screen instanceof AbstractContainerScreen<?> acs) {
+            try {
+                JsonObject cont = new JsonObject();
+                cont.addProperty("title", acs.getTitle().getString());
+                Map<String, Integer> cCounts = new LinkedHashMap<>();
+                Map<String, String> cNames = new HashMap<>();
+                for (Slot slot : acs.getMenu().slots) {
+                    if (slot.container == inv || !slot.hasItem()) continue;
+                    ItemStack st = slot.getItem();
+                    String id = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
+                    cCounts.merge(id, st.getCount(), Integer::sum);
+                    cNames.putIfAbsent(id, label(st, s));
+                }
+                JsonArray cArr = new JsonArray();
+                int added = 0;
+                for (Map.Entry<String, Integer> en : cCounts.entrySet()) {
+                    if (added++ >= 40) break;
+                    cArr.add(cNames.get(en.getKey()) + " x" + en.getValue());
+                }
+                cont.add("items", cArr);
+                o.add("open_container", cont);
+            } catch (Throwable t) {
+                Log.warn("Could not read open container: " + t);
+            }
+        }
 
         try {
             Map<String, Integer> ns = new HashMap<>();
